@@ -1,46 +1,43 @@
-import java.time.Clock;
-import java.time.DayOfWeek;
-import java.time.Instant;
-import java.time.LocalDateTime;
-import java.time.ZoneId;
-import java.time.ZoneOffset;
-import java.time.ZonedDateTime;
-import java.util.List;
-import java.util.Objects;
+import java.time.*;
+import java.time.format.DateTimeParseException;
+import java.util.*;
 
 /**
- * Have to run from the root instead of inside the repo
+ * Simple tests, only boundaries and exceptions for milestones 3-8.
+ * Run these commands from repo root:
  *   javac -d out src/HomeClock.java tests/HomeClockTest.java
  *   java -cp out HomeClockTest
- * Date configured: 2026-11-16 is a Monday.
+ * Configuration is 2026-11-16 as a Monday. In November Indy is UTC-5, India is UTC+5:30.
  * 
- * The program on its own shows errors around HomeClock and
- * thus it needs to be run together with HomeClock to actually work.
+ * HomeClock lines show errors as this file is not supposed to be run on its own.
  */
 public class HomeClockTest {
 
-    static int total = 0;
+    static int total = 0; 
     static int failed = 0;
 
-    // Test Schedule
+    // Schedule for testing
     static final List<HomeClock.Window> W = HomeClock.parseWindows(List.of(
             "me  class 10:00 14:30 Monday",
             "me  sleep 22:30 06:30 Monday",     // crosses midnight
-            "mom sleep 21:00 24:00 all",        // 24:00 = at the end of day
+            "mom sleep 21:00 24:00 all",        // 24:00 = end of day
             "mom sleep 00:00 05:30 weekday",
             "mom work  10:30 13:30 all"));
+
+    // Busy all day, everyday, not any free windows
+    static final List<HomeClock.Window> NEVER = HomeClock.parseWindows(List.of("me sleep 00:00 24:00 all"));
+
+    // Me free except for a 1-minute gap at 23:59
+    static final List<HomeClock.Window> GAP = HomeClock.parseWindows(List.of(
+            "me sleep 20:00 23:59 all",
+            "me sleep 00:00 08:00 all"));
 
     static ZonedDateTime indy(String iso) {
         return LocalDateTime.parse(iso).atZone(HomeClock.INDY);
     }
-    static ZonedDateTime ist(String iso) {
-        return LocalDateTime.parse(iso).atZone(HomeClock.IST);
-    }
 
-    // Comparing the window's label to what is expected
-    static void expect(String name, String expected, String who, ZonedDateTime t) {
-        HomeClock.Window w = HomeClock.busyWindow(W, who, t);
-        String actual = (w == null) ? null : w.label();
+    // Prints PASS/FAIL and keeps count
+    static void expectEq(String name, Object expected, Object actual) {
         total++;
 
         if (Objects.equals(expected, actual)) {
@@ -51,88 +48,92 @@ public class HomeClockTest {
         }
     }
 
-    static Clock clockAtIndy(String iso) {
-        return Clock.fixed(indy(iso).toInstant(), ZoneOffset.UTC);
+    // Label of who blocks the free window at given time 't'
+    static String busy(List<HomeClock.Window> w, String who, ZonedDateTime t) {
+        HomeClock.Window b = HomeClock.busyWindow(w, who, t);
+        return b == null ? null : b.label();
     }
 
-    // Checking verdict at a set Indy time
-    static void expectVerdict(String name, boolean good, String reason, String indyIso) {
-        HomeClock.Verdict v = HomeClock.verdict(W, clockAtIndy(indyIso));
-        total++;
-
-        if (v.good() == good && v.reason().equals(reason)) {
-            System.out.println("PASS  " + name);
-        } else {
-            failed++;
-            System.out.println("FAIL  " + name + "  expected=" + good + "/" + reason + " actual=" + v.good() + "/" + v.reason());
+    // Runs r and returns the exception it threw (null if none)
+    static Exception thrown(Runnable r) {
+        try {
+            r.run();
+            return null;
+        } catch (Exception e) {
+            return e;
         }
     }
 
-    static void check(String name, boolean ok) {
-        total++;
-        if (ok) {
-            System.out.println("PASS  " + name);
-        } else { 
-            failed++; System.out.println("FAIL  " + name); 
-        }
+    // Parses one schedule line and returns the error message (null if it's parsed)
+    static String parseError(String... lines) {
+        Exception e = thrown(() -> HomeClock.parseWindows(List.of(lines)));
+        return e == null ? null : e.getMessage();
     }
 
     public static void main(String[] args) {
-        // testing same day window where start is inclusive and end is exclusive
-        expect("me Mon 09:59 free before class",  null,    "me", indy("2026-11-16T09:59"));
-        expect("me Mon 10:00 class starts",       "class", "me", indy("2026-11-16T10:00"));
-        expect("me Mon 14:29 still in class",     "class", "me", indy("2026-11-16T14:29"));
-        expect("me Mon 14:30 class over",         null,    "me", indy("2026-11-16T14:30"));
 
-        // checks the day and tries to filter it out
-        expect("me Wed 10:30 no class on Wed",    null,    "me", indy("2026-11-18T10:30"));
+        // Milestone 3: parsing (boundaries) 
+        expectEq("00:00 parses", LocalTime.MIDNIGHT, HomeClock.parseTime("00:00"));
+        expectEq("23:59 parses", LocalTime.of(23, 59), HomeClock.parseTime("23:59"));
+        expectEq("24:00 is stored as midnight", LocalTime.MIDNIGHT, HomeClock.parseTime("24:00"));
+        expectEq("weekday is Mon-Fri", 5, HomeClock.parseDays("weekday").size());
+        expectEq("weekend is Sat+Sun", EnumSet.of(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY), HomeClock.parseDays("weekend"));
+        expectEq("all is 7 days", 7, HomeClock.parseDays("all").size());
+        expectEq("day names ignore case", DayOfWeek.MONDAY, HomeClock.parseDay("MON"));
+        expectEq("comments and blank lines skipped", 1, HomeClock.parseWindows(List.of("# comment", "", "me class 10:00 14:30 Monday")).size());
 
-        // window crossing midnight (22:30 -> 06:30)
-        expect("me Mon 22:29 free",               null,    "me", indy("2026-11-16T22:29"));
-        expect("me Mon 22:30 sleep starts",       "sleep", "me", indy("2026-11-16T22:30"));
-        expect("me Mon 23:59 asleep",             "sleep", "me", indy("2026-11-16T23:59"));
-        expect("me Tue 00:00 still asleep",       "sleep", "me", indy("2026-11-17T00:00"));
-        expect("me Tue 06:29 still asleep",       "sleep", "me", indy("2026-11-17T06:29"));
-        expect("me Tue 06:30 awake",              null,    "me", indy("2026-11-17T06:30"));
-        expect("me Tue 22:30 no Tue window",      null,    "me", indy("2026-11-17T22:30"));
+        // Milestone 3: parsing (exceptions)
+        expectEq("25:00 rejected", true, thrown(() -> HomeClock.parseTime("25:00")) instanceof DateTimeParseException);
+        expectEq("24:30 rejected", true, thrown(() -> HomeClock.parseTime("24:30")) instanceof DateTimeParseException);
+        expectEq("9:30 rejected (needs 09:30)", true, thrown(() -> HomeClock.parseTime("9:30")) instanceof DateTimeParseException);
+        expectEq("too few fields", "line 1: expected 5 fields (who label start end day), got 4", parseError("me sleep 00:00 08:00"));
+        expectEq("unknown day", "line 1: unknown day funday", parseError("me sleep 00:00 08:00 funday"));
+        expectEq("bad time", "line 1: bad time (use HH:mm, 24h)", parseError("me sleep 25:00 08:00 all"));
+        expectEq("unknown person", "line 1: who must be 'me' or 'mom', got 'dad'", parseError("dad sleep 00:00 08:00 all"));
+        expectEq("error line number skips comments", "line 3: unknown day funday", parseError("# header", "me class 10:00 14:30 Monday", "me sleep 00:00 08:00 funday"));
 
-        // ends at 24:00 (stored as 00:00) and weekday/all test
-        expect("mom Mon 20:59 free",              null,    "mom", ist("2026-11-16T20:59"));
-        expect("mom Mon 21:00 asleep",            "sleep", "mom", ist("2026-11-16T21:00"));
-        expect("mom Mon 23:59 asleep",            "sleep", "mom", ist("2026-11-16T23:59"));
-        expect("mom Tue 00:00 weekday sleep",     "sleep", "mom", ist("2026-11-17T00:00"));
-        expect("mom Tue 05:29 asleep",            "sleep", "mom", ist("2026-11-17T05:29"));
-        expect("mom Tue 05:30 awake",             null,    "mom", ist("2026-11-17T05:30"));
-        expect("mom Sat 00:00 not a weekday",     null,    "mom", ist("2026-11-21T00:00"));
-        expect("mom Sat 23:00 'all' still sleeps","sleep", "mom", ist("2026-11-21T23:00"));
+        // Milestone 4: is someone busy? (boundaries)
+        expectEq("1 min before class: free", null, busy(W, "me", indy("2026-11-16T09:59")));
+        expectEq("class start is busy (inclusive)", "class", busy(W, "me", indy("2026-11-16T10:00")));
+        expectEq("last minute of class: busy", "class", busy(W, "me", indy("2026-11-16T14:29")));
+        expectEq("class end is free (exclusive)", null, busy(W, "me", indy("2026-11-16T14:30")));
+        expectEq("midnight-crossing: 23:59 asleep", "sleep", busy(W, "me", indy("2026-11-16T23:59")));
+        expectEq("midnight-crossing: next day 00:00 asleep", "sleep", busy(W, "me", indy("2026-11-17T00:00")));
+        expectEq("midnight-crossing: 06:30 awake", null, busy(W, "me", indy("2026-11-17T06:30")));
+        expectEq("only Monday's sleep: Tuesday 22:30 free", null, busy(W, "me", indy("2026-11-17T22:30")));
+        expectEq("24:00 end: mom asleep at 23:59 IST", "sleep", busy(W, "mom", LocalDateTime.parse("2026-11-16T23:59").atZone(HomeClock.IST)));
+        expectEq("24:00 end: mom asleep at 00:00 IST next day", "sleep", busy(W, "mom", LocalDateTime.parse("2026-11-17T00:00").atZone(HomeClock.IST)));
 
-        // each person is judged in own time zone
-        // 2026-11-17T04:30Z = Mon 23:30 in Indy (UTC-5), Tue 10:00 in India (UTC+5:30).
-        Clock c = Clock.fixed(Instant.parse("2026-11-17T04:30:00Z"), ZoneOffset.UTC);
-        check("Indy local day is Monday (not UTC Tuesday)", HomeClock.localNow(c, "me").getDayOfWeek() == DayOfWeek.MONDAY);
-        check("India local day is Tuesday", HomeClock.localNow(c, "mom").getDayOfWeek() == DayOfWeek.TUESDAY);
-        check("me asleep via Clock at Mon 23:30", !HomeClock.isFree(W, "me", HomeClock.localNow(c, "me")));
-        check("mom free via Clock at Tue 10:00 IST", HomeClock.isFree(W, "mom", HomeClock.localNow(c, "mom")));
+        // Milestone 5: verdict 
+        HomeClock.Verdict yes = HomeClock.verdict(W, Clock.fixed(indy("2026-11-16T19:00").toInstant(), ZoneOffset.UTC));
+        expectEq("both free: YES", true, yes.good());
 
-        // verdict (Nov 2026 = EST, India is +10:30 ahead)
-        expectVerdict("both free -> YES", true, "Good time to call", "2026-11-16T09:00");
-        expectVerdict("only me busy (sleep)", false, "You're asleep", "2026-11-16T22:45");
-        expectVerdict("only mom busy (sleep)", false, "Mom is asleep", "2026-11-17T11:00");
-        expectVerdict("only mom busy (work)", false, "Mom is at work", "2026-11-18T01:00");
-        expectVerdict("both busy lists both", false, "You're in class; Mom is asleep", "2026-11-16T10:30");
-        expectVerdict("both busy (sleep + work)", false, "You're asleep; Mom is at work", "2026-11-17T02:00");
-        check("describe: unknown label still readable", HomeClock.describe("me", "gym").equals("You're busy (gym)"));
+        HomeClock.Verdict both = HomeClock.verdict(W, Clock.fixed(indy("2026-11-16T10:30").toInstant(), ZoneOffset.UTC));
+        expectEq("both busy: NO", false, both.good());
+        expectEq("both busy: both reasons listed", "You're in class; Mom is asleep", both.reason());
+        
+        HomeClock.Verdict early = HomeClock.verdict(W, Clock.fixed(indy("2026-11-16T18:59").toInstant(), ZoneOffset.UTC));
+        expectEq("1 min before Mom wakes: NO", false, early.good());
 
-        // rejecting bad input
-        try {
-            HomeClock.parseWindows(List.of("dad sleep 00:00 06:00 all"));
-            check("unknown person rejected", false);
-        } catch (IllegalArgumentException e) {
-            check("unknown person rejected", true);
-        }
+        // Milestone 6: next window (boundaries) 
+        Instant from = indy("2026-11-16T10:00").toInstant();
+        expectEq("next window starts Mon 19:00 Indy", Optional.of(indy("2026-11-16T19:00").toInstant()), HomeClock.nextGoodStart(W, from));
+        expectEq("1-minute gap is skipped", Optional.of(indy("2026-11-17T08:00").toInstant()), HomeClock.nextGoodStart(GAP, indy("2026-11-16T21:00").toInstant()));
+        expectEq("no window in 7 days: empty", Optional.empty(), HomeClock.nextGoodStart(NEVER, from));
+        expectEq("format 0 minutes", "0m", HomeClock.formatDuration(Duration.ZERO));
+        expectEq("format 59 minutes", "59m", HomeClock.formatDuration(Duration.ofMinutes(59)));
+        expectEq("format exact hour", "1h", HomeClock.formatDuration(Duration.ofMinutes(60)));
+        expectEq("format exact day", "1d", HomeClock.formatDuration(Duration.ofMinutes(1440)));
+        expectEq("format 1d 1h 1m", "1d 1h 1m", HomeClock.formatDuration(Duration.ofMinutes(1501)));
+
+        // Milestone 7/8: fake time
+        expectEq("fake clock gives the right instant", indy("2026-11-16T10:00").toInstant(), HomeClock.fakeClock("2026-11-16T10:00").instant());
 
         System.out.println();
         System.out.println((total - failed) + "/" + total + " passed");
-        if (failed > 0) System.exit(1);
+
+        if (failed > 0) {
+            System.exit(1);
+        }
     }
 }

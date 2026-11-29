@@ -1,5 +1,6 @@
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.time.Clock;
 import java.time.DayOfWeek;
@@ -98,7 +99,7 @@ public class HomeClock {
 
             String[] f = line.split("\\s+");
             if(f.length != 5) {
-                throw new IllegalArgumentException("line " + (i+1) + ": expected 5 fields " + "(who label start end day, got" + f.length);
+                throw new IllegalArgumentException("line " + (i+1) + ": expected 5 fields " + "(who label start end day), got " + f.length);
             }
             try {
                 String who = f[0].toLowerCase();
@@ -186,8 +187,8 @@ public class HomeClock {
             }  
         }
         if (reasons.isEmpty()) {
-                return new Verdict(true, "Good time to call");
-            }
+            return new Verdict(true, "Good time to call");
+        }
         return new Verdict(false, String.join("; ", reasons));
     }
 
@@ -293,6 +294,62 @@ public class HomeClock {
         System.out.println();
     }
 
+    // Milestone 7
+
+    // ANSI: how to clear screen and scrollback
+    static void clearScreen() {
+        System.out.print("\u001B[H\u001B[2J\u001B[3J");
+        System.out.flush();
+    }
+
+    // Full screen mode shows both clocks, verdict and next window
+    static void fullRender(List<Window> windows, Clock clock) {
+        showTimes(clock);
+        Verdict v = verdict(windows, clock);
+        showVerdict(v);
+        showNextWindow(windows, clock, v);
+    }
+
+    // Sleep until next minute so that the display changes with the minute
+    static void sleepToNextMinute() throws InterruptedException {
+        long ms = 60_000 - (System.currentTimeMillis() % 60_000);
+        Thread.sleep(ms + 100);     // +100 ms so that the thread lands after the boundary and never before
+    }
+
+    // Milestone 8
+
+    // Printing an error to stderr and exiting with status 1
+    static void fail(String msg) {
+        System.err.println(RED + "Error: " + msg + RESET);
+        System.exit(1);
+    }
+
+    static List<Window> loadOrFail(Path conf) {
+        try {
+            List<Window> windows = loadWindows(conf);
+            if (windows.isEmpty()) {
+                fail(conf + " has no schedule lines.");
+            }
+            return windows;
+        } catch (NoSuchFileException e) {
+            fail("cannot find " + conf.toAbsolutePath() + "\n       Run from folder containing schedule.conf file or use the path to it.");
+        } catch (IllegalArgumentException e) {
+            fail(conf + ", " + e.getMessage());
+        } catch (IOException e) {
+            fail("cannot read " + conf + " (" + e.getMessage() + ")");
+        }
+        return List.of();
+    }
+
+    // Building a fake clock from a String of type yyyy-MM-ddTHH:mm Indianapolis time, or else just exit
+    static Clock fakeClock(String text) {
+        try {
+            return Clock.fixed(LocalDateTime.parse(text).atZone(INDY).toInstant(), ZoneOffset.UTC);
+        } catch (DateTimeParseException e) {
+            fail("bad time '" + text + "'. Use yyyy-MM-ddTHH:mm in Indianapolis time, like 2026-11-25T19:30");
+            return null;    // This is funny because it is never reached
+        }
+    }
     static void showTimes(Clock clock) {
         ZonedDateTime me  = ZonedDateTime.now(clock.withZone(INDY));
         ZonedDateTime mom = ZonedDateTime.now(clock.withZone(IST));
@@ -314,19 +371,33 @@ public class HomeClock {
         System.out.println();
     }
 
-    public static void main(String[] args) throws IOException {
+    public static void main(String[] args) throws IOException, InterruptedException {
         Path conf = Path.of(args.length > 0 ? args[0] : "schedule.conf");
+        List<Window> windows = loadOrFail(conf);
 
-        Clock clock = Clock.systemUTC();
         if (args.length > 1) {
-            clock = Clock.fixed(LocalDateTime.parse(args[1]).atZone(INDY).toInstant(), ZoneOffset.UTC);
+            fullRender(windows, fakeClock(args[1]));
+            return;
         }
         
-        List<Window> windows = loadWindows(conf);
+        String warning = null;
+        while (true) {
+            clearScreen();
+            fullRender(windows, Clock.systemUTC());
+            if (warning != null) {
+                System.out.println(RED + warning + RESET);
+            }
+            System.out.println("Refreshes every minute. Ctrl + C to quit.");
+            sleepToNextMinute();
 
-        showTimes(clock);
-        Verdict v = verdict(windows, clock);
-        showVerdict(v);
-        showNextWindow(windows, clock, v);
+            // Re-reading schedule for any edits made
+            // Also keeps last good copy before edits if file breaks
+            try {
+                windows = loadWindows(conf);
+                warning = null;
+            } catch (IOException | IllegalArgumentException e) {
+                warning = "schedule not reloaded: " + e.getMessage();
+            }
+        }
     }
 }
