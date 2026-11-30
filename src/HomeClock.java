@@ -21,74 +21,92 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+/**
+ * Home Clock: shows Indianapolis and India time side by side and says whether
+ * it's a good time to call Mom right now, and if not, when the next good window is.
+ *
+ * Usage: java HomeClock.java [schedule file] [fake Indy time like 2026-11-25T19:30]
+ * With a fake time it prints one screen and exits; otherwise it refreshes every minute.
+ */
 public class HomeClock {
+
+    // Named zones instead of fixed offsets so Indy's daylight saving switch is handled for me.
+    // The gap to India is 9.5h in summer and 10.5h in winter, so hardcoding either one is wrong half the year.
     static final ZoneId INDY = ZoneId.of("America/Indiana/Indianapolis");
     static final ZoneId IST  = ZoneId.of("Asia/Kolkata");
-    static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("EEE d MMM  hh:mm a"); // Example output: "Wed 11 Nov  08:30 PM"
+
+    static final DateTimeFormatter FMT = DateTimeFormatter.ofPattern("EEE d MMM  hh:mm a"); // e.g. "Wed 11 Nov  08:30 PM"
     static final int COL = 25;
-    static final String RULE = "\u2500".repeat(COL * 2 + 1); // Trying to have a row of '-' before and after the matrix is printed.
+    static final String RULE = "─".repeat(COL * 2 + 1);    // horizontal line drawn above and below the two clocks
+
+    // Respects the NO_COLOR convention, since some terminals (and redirected output) print escape codes as junk.
     static final boolean COLOR = System.getenv("NO_COLOR") == null;
     static final String GREEN = COLOR ? "\u001B[32m" : "";
-    static final String RED = COLOR ? "\u001B[31m" : "";
-    static final String BOLD = COLOR ? "\u001B[1m" : "";
-    static final String RESET = COLOR ? "\u001B[0m" : "";
-    
+    static final String RED   = COLOR ? "\u001B[31m" : "";
+    static final String BOLD  = COLOR ? "\u001B[1m"  : "";
+    static final String RESET = COLOR ? "\u001B[0m"  : "";
+
+    /**
+     * One busy block from schedule.conf. start/end are in that person's OWN local time,
+     * which is way easier to write down than converting Mom's schedule to Indy time by hand.
+     */
     record Window(String who, String label, LocalTime start, LocalTime end, Set<DayOfWeek> days) {}
 
+    record Verdict(boolean good, String reason) {}
+
+
+    // Reading schedule.conf
+
     static final Map<String, DayOfWeek> DAY_SHORT = Map.of(
-            "mon", DayOfWeek.MONDAY,    
+            "mon", DayOfWeek.MONDAY,
             "tue", DayOfWeek.TUESDAY,
-            "wed", DayOfWeek.WEDNESDAY, 
+            "wed", DayOfWeek.WEDNESDAY,
             "thu", DayOfWeek.THURSDAY,
-            "fri", DayOfWeek.FRIDAY,    
+            "fri", DayOfWeek.FRIDAY,
             "sat", DayOfWeek.SATURDAY,
             "sun", DayOfWeek.SUNDAY
-        );    
+    );
 
-    // Gets the day of one single line
-    static DayOfWeek parseDay(String name) {        
-        String use = name.toLowerCase();
-        if (DAY_SHORT.containsKey(use)) {
-            return DAY_SHORT.get(use);
+    // Accepts both "mon" and "Monday" (any case)
+    static DayOfWeek parseDay(String name) {
+        String key = name.toLowerCase();
+        if (DAY_SHORT.containsKey(key)) {
+            return DAY_SHORT.get(key);
         }
         try {
-            return DayOfWeek.valueOf(use.toUpperCase());
+            return DayOfWeek.valueOf(key.toUpperCase());
         } catch (IllegalArgumentException e) {
+            // Java's own message here is about enum constants, which means nothing to someone editing a config file
             throw new IllegalArgumentException("unknown day " + name);
         }
     }
 
-    // Parses the day name; can be solo, list, weekend, weekday, all
-    static Set<DayOfWeek> parseDays(String use1) {      
-        switch (use1.toLowerCase()) {
-            case "all" -> {
-                return EnumSet.allOf(DayOfWeek.class);
-            }
-            
-            case "weekday" -> {
-                return EnumSet.range(DayOfWeek.MONDAY, DayOfWeek.FRIDAY);
-            }
-
-            case "weekend" -> {
-                return EnumSet.range(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY);
-            }
+    // The day field can be a single day, a comma list (mon,wed,fri), or weekday / weekend / all
+    static Set<DayOfWeek> parseDays(String text) {
+        switch (text.toLowerCase()) {
+            case "all"     -> { return EnumSet.allOf(DayOfWeek.class); }
+            case "weekday" -> { return EnumSet.range(DayOfWeek.MONDAY, DayOfWeek.FRIDAY); }
+            case "weekend" -> { return EnumSet.range(DayOfWeek.SATURDAY, DayOfWeek.SUNDAY); }
         }
 
         Set<DayOfWeek> days = EnumSet.noneOf(DayOfWeek.class);
-        for (String name : use1.split(",")) {
+        for (String name : text.split(",")) {
             days.add(parseDay(name));
         }
         return days;
     }
 
-    // Parses time as HH:mm, also I check the midnight boundary just in case
+    // LocalTime has no 24:00, but "sleep 21:00 24:00" reads much more naturally than ending at 23:59
+    // (which leaves a fake 1-minute free gap). Storing it as 00:00 works because busyWindow() then treats
+    // it as a window that runs up to midnight.
     static LocalTime parseTime(String t) {
-        return t.equals("24:00") ? LocalTime.MIDNIGHT : LocalTime.parse(t);    // Return 24:00 if its midnight else just the parsed time.
+        return t.equals("24:00") ? LocalTime.MIDNIGHT : LocalTime.parse(t);
     }
 
     /**
-     * Parses schedule lines: who label start end day. Blank lines and
-     * lines starting with '#' are skipped
+     * Parses lines of the form: who label start end day.
+     * Blank lines and lines starting with '#' are skipped. Every error is rethrown with the
+     * line number in front, so a typo in the config points straight at the line to fix.
      */
     static List<Window> parseWindows(List<String> lines) {
         List<Window> windows = new ArrayList<>();
@@ -97,20 +115,23 @@ public class HomeClock {
             String line = lines.get(i).strip();
             if (line.isEmpty() || line.startsWith("#")) continue;
 
-            String[] f = line.split("\\s+");
-            if(f.length != 5) {
-                throw new IllegalArgumentException("line " + (i+1) + ": expected 5 fields " + "(who label start end day), got " + f.length);
+            String[] fields = line.split("\\s+");
+            if (fields.length != 5) {
+                throw new IllegalArgumentException("line " + (i + 1) + ": expected 5 fields "
+                        + "(who label start end day), got " + fields.length);
             }
             try {
-                String who = f[0].toLowerCase();
-                if(!who.equals("me") && !who.equals("mom")) {
-                    throw new IllegalArgumentException("who must be 'me' or 'mom', got '" + f[0] + "'");
+                String who = fields[0].toLowerCase();
+                if (!who.equals("me") && !who.equals("mom")) {
+                    throw new IllegalArgumentException("who must be 'me' or 'mom', got '" + fields[0] + "'");
                 }
-                windows.add(new Window(who, f[1], parseTime(f[2]), parseTime(f[3]), parseDays(f[4])));
+                windows.add(new Window(who, fields[1], parseTime(fields[2]), parseTime(fields[3]), parseDays(fields[4])));
             } catch (DateTimeParseException e) {
-                throw new IllegalArgumentException("line " + (i+1) + ": bad time (use HH:mm, 24h)");
+                // Caught before IllegalArgumentException on purpose: DateTimeParseException is a subclass of it,
+                // and its default message is a long Java-ish sentence instead of a hint about the format.
+                throw new IllegalArgumentException("line " + (i + 1) + ": bad time (use HH:mm, 24h)");
             } catch (IllegalArgumentException e) {
-                throw new IllegalArgumentException("line " + (i+1) + ": " + e.getMessage());
+                throw new IllegalArgumentException("line " + (i + 1) + ": " + e.getMessage());
             }
         }
         return windows;
@@ -118,19 +139,28 @@ public class HomeClock {
 
     static List<Window> loadWindows(Path file) throws IOException {
         return parseWindows(Files.readAllLines(file));
-    }   
+    }
 
-    // Milestone 4
-    // Finding timezone of person
+
+    // Who is busy right now?
+
     static ZoneId zoneOf(String who) {
         return who.equals("me") ? INDY : IST;
     }
 
-    // Finding time for given 'who'
     static ZonedDateTime localNow(Clock clock, String who) {
         return ZonedDateTime.now(clock.withZone(zoneOf(who)));
     }
 
+    /**
+     * Returns the window that keeps `who` busy at their local time, or null if they're free.
+     * Start is inclusive and end is exclusive, so back-to-back windows don't overlap.
+     *
+     * The tricky case is a window that crosses midnight, like Monday sleep 22:30 -> 06:30.
+     * At 23:00 Monday it's the "evening half" (today is Monday). But at 02:00 it's already
+     * Tuesday, so the "morning half" has to look at YESTERDAY's day to know the window applies.
+     * Without that check, my Monday-night sleep would quietly disappear after midnight.
+     */
     static Window busyWindow(List<Window> windows, String who, ZonedDateTime local) {
         LocalTime t = local.toLocalTime();
         DayOfWeek today = local.getDayOfWeek();
@@ -140,12 +170,10 @@ public class HomeClock {
             if (!w.who().equals(who)) continue;
 
             if (w.end().isAfter(w.start())) {
-                // For the same day: start <= t < end
                 if (w.days().contains(today) && !t.isBefore(w.start()) && t.isBefore(w.end())) {
                     return w;
                 }
             } else {
-                // When the start and end time cross midnight in between
                 boolean evening = w.days().contains(today) && !t.isBefore(w.start());
                 boolean morning = w.days().contains(yesterday) && t.isBefore(w.end());
                 if (evening || morning) {
@@ -154,37 +182,34 @@ public class HomeClock {
             }
         }
         return null;
-    } 
+    }
 
     static boolean isFree(List<Window> windows, String who, ZonedDateTime local) {
         return busyWindow(windows, who, local) == null;
     }
 
-
-    // Milestone 5
-    record Verdict(boolean good, String reason) {}
-
-    // Uses data from schedule file to describe situations
+    // Turns a schedule label into a readable reason; unknown labels still show up instead of being dropped
     static String describe(String who, String label) {
         String subject = who.equals("me") ? "You're" : "Mom is";
         String state = switch (label.toLowerCase()) {
             case "sleep" -> "asleep";
-            case "class" -> "in class";          
-            case "work" -> "at work";           
-            case "study" -> "studying";          
-            default -> "busy (" + label + ")";
+            case "class" -> "in class";
+            case "work"  -> "at work";
+            case "study" -> "studying";
+            default      -> "busy (" + label + ")";
         };
         return subject + " " + state;
     }
 
-    // Returning YES if both people are free; otherwise NO + listing reasons
+    // YES if both are free. Otherwise NO, listing every reason (not just the first) so you can tell
+    // whether it's worth texting first or just waiting.
     static Verdict verdict(List<Window> windows, Clock clock) {
         List<String> reasons = new ArrayList<>();
         for (String who : new String[] {"me", "mom"}) {
             Window w = busyWindow(windows, who, localNow(clock, who));
             if (w != null) {
                 reasons.add(describe(who, w.label()));
-            }  
+            }
         }
         if (reasons.isEmpty()) {
             return new Verdict(true, "Good time to call");
@@ -192,17 +217,28 @@ public class HomeClock {
         return new Verdict(false, String.join("; ", reasons));
     }
 
-    // Milestone 6
-    static final int SEARCH_MINUTES = 7 * 24 * 60;     // weekly schedule repeat
-    static final int MIN_WINDOW_MINUTES = 15;          // time to check for a free stretch
 
-    // True if both people are free at given instant (accounting for time zones)
+    // Finding the next good window
+
+    static final int SEARCH_MINUTES = 7 * 24 * 60;   // the schedule repeats weekly, so a week ahead covers every case
+    static final int MIN_WINDOW_MINUTES = 15;        // anything shorter isn't really time for a call
+
+    // Both checks use the same instant, converted into each person's zone
     static boolean bothFree(List<Window> windows, Instant t) {
-        return isFree(windows, "me", ZonedDateTime.ofInstant(t, INDY)) && isFree(windows, "mom", ZonedDateTime.ofInstant(t, IST));
+        return isFree(windows, "me", ZonedDateTime.ofInstant(t, INDY))
+            && isFree(windows, "mom", ZonedDateTime.ofInstant(t, IST));
     }
 
-    // Checking and stepping forward one minute per time (starting point is 'from')
-    // Checks the whole week and finds the first minute where both people are free
+    /*
+     * I went back and forth between two ways of finding the next window:
+     *   1. convert every window into "absolute" time and intersect the intervals, or
+     *   2. just step forward one minute at a time and ask "are we both free?".
+     * Option 1 is "smarter" but gets messy fast with midnight-crossing windows, two time zones and DST.
+     * Option 2 is at most 10,080 checks for a whole week, which runs instantly, and it reuses
+     * busyWindow(), so the search can never disagree with the YES/NO verdict. Simple won.
+     */
+
+    // First minute after `from` where bothFree() equals wantFree (true = window opens, false = window closes)
     static Optional<Instant> firstMinute(List<Window> windows, Instant from, boolean wantFree) {
         Instant base = from.truncatedTo(ChronoUnit.MINUTES);
         for (int i = 1; i <= SEARCH_MINUTES; i++) {
@@ -214,7 +250,7 @@ public class HomeClock {
         return Optional.empty();
     }
 
-    // Counts minutes which are free for both people, capped at MIN_WINDOW_MINUTES
+    // Counts consecutive free minutes starting at t, stopping at `cap` since that's all the caller needs to know
     static int freeRun(List<Window> windows, Instant t, int cap) {
         int n = 0;
         while (n < cap && bothFree(windows, t.plus(n, ChronoUnit.MINUTES))) {
@@ -223,8 +259,8 @@ public class HomeClock {
         return n;
     }
 
-    // Finding when the window of MIN_WINDOW_MINUTES opens up
-    // Also skips tiny gaps
+    // Like firstMinute(..., true) but skips free stretches shorter than MIN_WINDOW_MINUTES.
+    // Without this, a schedule line ending at 23:59 makes it announce a 1-minute "window" at 11:59 PM.
     static Optional<Instant> nextGoodStart(List<Window> windows, Instant from) {
         Instant base = from.truncatedTo(ChronoUnit.MINUTES);
         int i = 1;
@@ -238,12 +274,12 @@ public class HomeClock {
             if (run >= MIN_WINDOW_MINUTES) {
                 return Optional.of(t);
             }
-            i += run;   // since it's so short, just jump past this
+            i += run;   // the gap was too short, so jump past it instead of rechecking each minute of it
         }
         return Optional.empty();
     }
 
-    // Example: 135 min -> 2h 15m, 1500 min -> 1d 1h etc.
+    // 135 min -> "2h 15m", 1500 min -> "1d 1h". Zero parts are left out, except a plain "0m".
     static String formatDuration(Duration d) {
         long min = d.toMinutes();
         long days = min / 1440;
@@ -258,17 +294,39 @@ public class HomeClock {
         }
         if (mins > 0 || sb.length() == 0) {
             sb.append(mins).append("m");
-        } 
+        }
         return sb.toString().strip();
     }
 
-    // How to print the free windows
+
+    // Printing 
+    static void showTimes(Clock clock) {
+        ZonedDateTime me  = ZonedDateTime.now(clock.withZone(INDY));
+        ZonedDateTime mom = ZonedDateTime.now(clock.withZone(IST));
+        System.out.println();
+        System.out.println(RULE);
+        System.out.printf("%-30s %-22s%n", "Indianapolis (me)", "India (Mom)");
+        System.out.printf("%-30s %-22s%n", me.format(FMT), mom.format(FMT));
+        System.out.println(RULE);
+        System.out.println();
+    }
+
+    static void showVerdict(Verdict v) {
+        if (v.good()) {
+            System.out.println(BOLD + GREEN + "YES  " + v.reason() + RESET);
+        } else {
+            System.out.println(BOLD + RED + "NO   " + v.reason() + RESET);
+        }
+        System.out.println();
+    }
+
+    // Shows one moment in both zones, since "7:30 PM" alone doesn't tell Mom anything
     static void showBoth(Instant t) {
         System.out.printf("  %-4s %s%n", "me", ZonedDateTime.ofInstant(t, INDY).format(FMT));
         System.out.printf("  %-4s %s%n", "Mom", ZonedDateTime.ofInstant(t, IST).format(FMT));
     }
 
-    // When to show the free windows
+    // If it's a good time now, the useful info is how long it lasts. If not, it's when the next one starts.
     static void showNextWindow(List<Window> windows, Clock clock, Verdict v) {
         Instant now = clock.instant();
 
@@ -277,7 +335,7 @@ public class HomeClock {
             if (end.isEmpty()) {
                 System.out.println("You are both free for the next 7 days.");
             } else {
-                System.out.println("Window closes in " + formatDuration(Duration.between(now, end.get()))  + ":");
+                System.out.println("Window closes in " + formatDuration(Duration.between(now, end.get())) + ":");
                 showBoth(end.get());
             }
         } else {
@@ -294,15 +352,6 @@ public class HomeClock {
         System.out.println();
     }
 
-    // Milestone 7
-
-    // ANSI: how to clear screen and scrollback
-    static void clearScreen() {
-        System.out.print("\u001B[H\u001B[2J\u001B[3J");
-        System.out.flush();
-    }
-
-    // Full screen mode shows both clocks, verdict and next window
     static void fullRender(List<Window> windows, Clock clock) {
         showTimes(clock);
         Verdict v = verdict(windows, clock);
@@ -310,20 +359,28 @@ public class HomeClock {
         showNextWindow(windows, clock, v);
     }
 
-    // Sleep until next minute so that the display changes with the minute
-    static void sleepToNextMinute() throws InterruptedException {
-        long ms = 60_000 - (System.currentTimeMillis() % 60_000);
-        Thread.sleep(ms + 100);     // +100 ms so that the thread lands after the boundary and never before
+    // [3J also wipes the scrollback; without it every refresh piles up above the last one when you scroll
+    static void clearScreen() {
+        System.out.print("\u001B[H\u001B[2J\u001B[3J");
+        System.out.flush();
     }
 
-    // Milestone 8
+    // Sleeping a flat 60s drifts, so the clock would end up changing partway through a minute.
+    // Waking right on the minute keeps it in sync with the system clock.
+    static void sleepToNextMinute() throws InterruptedException {
+        long ms = 60_000 - (System.currentTimeMillis() % 60_000);
+        Thread.sleep(ms + 100);     // +100ms so it lands just after the boundary and never just before it
+    }
 
-    // Printing an error to stderr and exiting with status 1
+
+    // Startup and errors
+
     static void fail(String msg) {
         System.err.println(RED + "Error: " + msg + RESET);
         System.exit(1);
     }
 
+    // Turns every way the schedule can go wrong into one readable line instead of a stack trace
     static List<Window> loadOrFail(Path conf) {
         try {
             List<Window> windows = loadWindows(conf);
@@ -332,46 +389,27 @@ public class HomeClock {
             }
             return windows;
         } catch (NoSuchFileException e) {
-            fail("cannot find " + conf.toAbsolutePath() + "\n       Run from folder containing schedule.conf file or use the path to it.");
+            fail("cannot find " + conf.toAbsolutePath()
+                    + "\n       Run from the folder containing schedule.conf, or pass the path to it.");
         } catch (IllegalArgumentException e) {
             fail(conf + ", " + e.getMessage());
         } catch (IOException e) {
             fail("cannot read " + conf + " (" + e.getMessage() + ")");
         }
-        return List.of();
+        return List.of();   // unreachable (fail() exits), but the compiler can't know that
     }
 
-    // Building a fake clock from a String of type yyyy-MM-ddTHH:mm Indianapolis time, or else just exit
+    // A fixed clock lets me (and the tests) check any moment of the week without waiting for it
     static Clock fakeClock(String text) {
         try {
             return Clock.fixed(LocalDateTime.parse(text).atZone(INDY).toInstant(), ZoneOffset.UTC);
         } catch (DateTimeParseException e) {
             fail("bad time '" + text + "'. Use yyyy-MM-ddTHH:mm in Indianapolis time, like 2026-11-25T19:30");
-            return null;    // This is funny because it is never reached
+            return null;    // unreachable, same reason as above
         }
     }
-    static void showTimes(Clock clock) {
-        ZonedDateTime me  = ZonedDateTime.now(clock.withZone(INDY));
-        ZonedDateTime mom = ZonedDateTime.now(clock.withZone(IST));
-        System.out.println();
-        System.out.println(RULE);  
-        System.out.printf("%-30s %-22s%n", "Indianapolis (me)", "India (Mom)");
-        System.out.printf("%-30s %-22s%n", me.format(FMT), mom.format(FMT));
-        System.out.println(RULE);
-        System.out.println();
-    }
 
-    // Prints green YES and red NO along with reason why
-    static void showVerdict(Verdict v) {
-        if (v.good()) {
-            System.out.println(BOLD + GREEN + "YES  " + v.reason() + RESET);
-        } else {
-            System.out.println(BOLD + RED + "NO   " + v.reason() + RESET);
-        }
-        System.out.println();
-    }
-
-    public static void main(String[] args) throws IOException, InterruptedException {
+    public static void main(String[] args) throws InterruptedException {
         Path conf = Path.of(args.length > 0 ? args[0] : "schedule.conf");
         List<Window> windows = loadOrFail(conf);
 
@@ -379,7 +417,7 @@ public class HomeClock {
             fullRender(windows, fakeClock(args[1]));
             return;
         }
-        
+
         String warning = null;
         while (true) {
             clearScreen();
@@ -390,8 +428,8 @@ public class HomeClock {
             System.out.println("Refreshes every minute. Ctrl + C to quit.");
             sleepToNextMinute();
 
-            // Re-reading schedule for any edits made
-            // Also keeps last good copy before edits if file breaks
+            // Re-read every minute so schedule edits show up without a restart. If the edit broke
+            // the file, keep the last good schedule and show a warning instead of crashing mid-use.
             try {
                 windows = loadWindows(conf);
                 warning = null;

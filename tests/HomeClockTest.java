@@ -3,17 +3,19 @@ import java.time.format.DateTimeParseException;
 import java.util.*;
 
 /**
- * Simple tests, only boundaries and exceptions for milestones 3-8.
- * Run these commands from repo root:
+ * Boundary and error-case tests for milestones 3-8. No JUnit on purpose: a plain main()
+ * means anyone can run these with just a JDK, same as the app itself.
+ *
+ * Run from the repo root (both files have to be compiled together, which is also why an
+ * editor may show HomeClock.* as unresolved when this file is opened on its own):
  *   javac -d out src/HomeClock.java tests/HomeClockTest.java
  *   java -cp out HomeClockTest
- * Configuration is 2026-11-16 as a Monday. In November Indy is UTC-5, India is UTC+5:30.
- * 
- * HomeClock lines show errors as this file is not supposed to be run on its own.
+ *
+ * Dates use 2026-11-16, a Monday. In November Indy is UTC-5 and India is UTC+5:30 (10.5h apart).
  */
 public class HomeClockTest {
 
-    static int total = 0; 
+    static int total = 0;
     static int failed = 0;
 
     // Schedule for testing
